@@ -23,6 +23,7 @@
 #include "f_decoder_wrapper.h"
 #include "f_enhancement_pair.h"
 #include "filter_internal.h"
+#include "video/img_format.h"
 #include "video/mp_image.h"
 
 // PTS-match tolerance, in seconds.
@@ -44,7 +45,26 @@ struct priv {
     bool bl_eof;
     bool el_eof;
     bool el_seen;
+
+    // BL frames must not be retained, see bl_queue_limit(). Assumed until
+    // the first BL frame says otherwise.
+    bool bl_scarce;
 };
+
+// MediaCodec frames are output buffers of the decoder. There are few of them,
+// their number can't be raised with mp_decoder_wrapper_set_extra_hw_frames(),
+// and they only return to the decoder once the frame is rendered or freed.
+// Pulling a BL frame before the output wants one makes the decoder decode
+// ahead; with no free buffer, libavcodec's mediacodec wrapper keeps polling
+// inside avcodec_send_packet() and never returns, which also blocks the EL
+// decoder (same thread). So a single BL frame is pulled, only when the output
+// wants a frame, and passed on as soon as its EL frame is there. In this mode
+// the queue_full give-up below can't fire: a lone BL frame is released only
+// by el_eof or by a newer EL frame.
+static int bl_queue_limit(struct priv *p)
+{
+    return p->bl_scarce ? 1 : QUEUE_MAX;
+}
 
 static int pts_cmp(double a, double b)
 {
@@ -56,11 +76,12 @@ static int pts_cmp(double a, double b)
 }
 
 // Pull available frames from `pin` into `queue` until either no data is
-// ready or the queue is full. Sets *eof if the upstream signaled EOF.
+// ready or the queue holds `max` frames. Sets *eof if the upstream signaled
+// EOF.
 static void drain_pin(struct mp_filter *f, struct mp_pin *pin,
-                      struct mp_image ***queue, int *num, bool *eof)
+                      struct mp_image ***queue, int *num, bool *eof, int max)
 {
-    while (!*eof && *num < QUEUE_MAX) {
+    while (!*eof && *num < max) {
         if (!mp_pin_out_request_data(pin))
             return;
         struct mp_frame fr = mp_pin_out_read(pin);
@@ -121,12 +142,26 @@ static void pair_process(struct mp_filter *f)
     struct mp_pin *in = f->ppins[0];
     struct mp_pin *out = f->ppins[1];
 
-    drain_pin(f, in, &p->bl_pending, &p->num_bl_pending, &p->bl_eof);
-    drain_pin(f, p->el_in, &p->el_pending, &p->num_el_pending, &p->el_eof);
-    if (p->num_el_pending > 0)
-        p->el_seen = true;
+    while (1) {
+        // Drained on every iteration, so that an EL request stays pending
+        // whenever there is room, e.g. after stale EL frames were dropped.
+        drain_pin(f, p->el_in, &p->el_pending, &p->num_el_pending,
+                  &p->el_eof, QUEUE_MAX);
+        if (p->num_el_pending > 0)
+            p->el_seen = true;
 
-    while (mp_pin_in_needs_data(out)) {
+        // Scarce BL frames are pulled one at a time, and only if they can be
+        // passed on, so this has to be done again after each emitted frame.
+        if (!p->bl_scarce || mp_pin_in_needs_data(out)) {
+            drain_pin(f, in, &p->bl_pending, &p->num_bl_pending, &p->bl_eof,
+                      bl_queue_limit(p));
+            if (p->num_bl_pending)
+                p->bl_scarce = p->bl_pending[0]->imgfmt == IMGFMT_MEDIACODEC;
+        }
+
+        if (!mp_pin_in_needs_data(out))
+            return;
+
         if (p->num_bl_pending == 0) {
             if (p->bl_eof) {
                 while (p->num_el_pending)
@@ -192,6 +227,7 @@ static void pair_reset(struct mp_filter *f)
     p->bl_eof = false;
     p->el_eof = false;
     p->el_seen = false;
+    p->bl_scarce = true;
 }
 
 static void pair_destroy(struct mp_filter *f)
@@ -225,6 +261,7 @@ struct mp_filter *mp_enhancement_pair_create(struct mp_filter *parent,
     mp_filter_add_pin(f, MP_PIN_OUT, "out");
 
     struct priv *p = f->priv;
+    p->bl_scarce = true;
     p->el_dec = mp_decoder_wrapper_create(f, el_sh);
     if (p->el_dec)
         mp_decoder_wrapper_set_extra_hw_frames(p->el_dec, QUEUE_MAX);
